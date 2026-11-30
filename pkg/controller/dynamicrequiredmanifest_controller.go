@@ -29,7 +29,7 @@ type ResourceClient interface {
 	Informer() cache.SharedIndexInformer
 }
 
-func NewDynamicRequiredManifestController(name string, manifest []byte, key types.NamespacedName, gvr schema.GroupVersionResource, operatorClient *clients.OperatorClient, dynamicClient dynamic.Interface, resourceClient ResourceClient, recorder events.Recorder) factory.Controller {
+func NewDynamicRequiredManifestController(name string, manifest []byte, key types.NamespacedName, gvr schema.GroupVersionResource, operatorClient *clients.OperatorClient, dynamicClient dynamic.Interface, resourceClient ResourceClient, recorder events.Recorder, onApplied ...func()) factory.Controller {
 	c := &dynamicRequiredManifestController{
 		manifest:         manifest,
 		name:             name,
@@ -41,6 +41,14 @@ func NewDynamicRequiredManifestController(name string, manifest []byte, key type
 		objectGetFunc:    resourceClient.Get,
 	}
 
+	if len(onApplied) > 0 {
+		c.onApplied = func() {
+			spec, _, _, err := operatorClient.GetOperatorState()
+			if err == nil && spec.ManagementState == operatorv1.Managed {
+				onApplied[0]()
+			}
+		}
+	}
 	return factory.New().WithSync(c.sync).WithSyncDegradedOnError(operatorClient).WithInformers(operatorClient.Informer(), resourceClient.Informer()).ToController(c.name, recorder)
 }
 
@@ -130,6 +138,7 @@ type getObjectFunc func(types.NamespacedName) (runtime.Object, error)
 // Users of the cluster are free to modify them as they please.
 type dynamicRequiredManifestController struct {
 	name             string
+	onApplied        func()
 	key              types.NamespacedName
 	gvr              schema.GroupVersionResource
 	manifest         []byte
@@ -167,11 +176,14 @@ func (c *dynamicRequiredManifestController) sync(ctx context.Context, _ factory.
 
 	if !shouldUpdate {
 		logger.V(4).Info("no updates needed")
+		if c.onApplied != nil {
+			c.onApplied()
+		}
 		return nil
 	}
 
 	logger.V(2).Info(fmt.Sprintf("%s %q does not meet requirements, applying ...", c.gvr, c.key))
-	return c.applyFunc(
+	err = c.applyFunc(
 		ctx,
 		c.key,
 		c.name,
@@ -179,4 +191,8 @@ func (c *dynamicRequiredManifestController) sync(ctx context.Context, _ factory.
 		c.gvr,
 		c.manifest,
 	)
+	if err == nil && c.onApplied != nil {
+		c.onApplied()
+	}
+	return err
 }
