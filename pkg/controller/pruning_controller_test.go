@@ -3,10 +3,11 @@ package controller
 import (
 	"context"
 	"fmt"
+	"testing"
+
 	configv1 "github.com/openshift/api/config/v1"
 	applyoperatorv1 "github.com/openshift/client-go/operator/applyconfigurations/operator/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"testing"
 
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"

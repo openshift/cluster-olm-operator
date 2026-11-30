@@ -9,6 +9,7 @@ metadata:
     capability.openshift.io/name: "OperatorLifecycleManagerV1"
 rules:
   # Label-based pruning of cluster-scoped managed default catalogs.
+  # The existing clustercatalogs rule below already grants list/watch.
   - apiGroups:
       - olm.operatorframework.io
     resources:

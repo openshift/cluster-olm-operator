@@ -86,7 +86,7 @@ func (b *Builder) BuildControllers(subDirectories ...string) (map[string]factory
 
 		log.Info("Iterating through manifests", "directory", manifestDir)
 
-		if err := WalkYAMLManifestsDir(manifestDir, func(path string, manifest *unstructured.Unstructured, manifestData []byte) error {
+		if err := WalkYAMLManifestsDir(manifestDir, func(path string, manifest *unstructured.Unstructured, _ []byte) error {
 			log.Info("Processing YAML", "file", path)
 
 			// Mark the object itself, rather than pod templates or selectors. Persist
@@ -95,7 +95,7 @@ func (b *Builder) BuildControllers(subDirectories ...string) (map[string]factory
 			if err != nil {
 				return err
 			}
-			if err := os.WriteFile(path, manifestData, 0o644); err != nil {
+			if err := os.WriteFile(path, manifestData, 0o600); err != nil {
 				return fmt.Errorf("writing managed manifest %s: %w", path, err)
 			}
 

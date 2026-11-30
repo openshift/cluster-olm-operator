@@ -1,10 +1,11 @@
 package controller
 
 import (
+	"testing"
+
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/yaml"
-	"testing"
 )
 
 func TestMarkManagedResource(t *testing.T) {

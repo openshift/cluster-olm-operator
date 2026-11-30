@@ -63,3 +63,23 @@ func TestOperatorMayBindPruningRoleWithoutClusterWideDelete(t *testing.T) {
 	}
 	require.True(t, mayBind, "operator must be authorized to bind its generated pruning Role")
 }
+
+func TestOperatorCanListEveryPruningScope(t *testing.T) {
+	_, source, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(source), "../../manifests/0000_51_olm_02_operator_clusterrole.yaml"))
+	require.NoError(t, err)
+	var role rbacv1.ClusterRole
+	require.NoError(t, yaml.Unmarshal(data, &role))
+	for _, scope := range DefaultPruningScopes() {
+		t.Run(scope.Resource.String(), func(t *testing.T) {
+			allowed := false
+			for _, rule := range role.Rules {
+				if slices.Contains(rule.APIGroups, scope.Resource.Group) && slices.Contains(rule.Resources, scope.Resource.Resource) && slices.Contains(rule.Verbs, "list") && len(rule.ResourceNames) == 0 {
+					allowed = true
+				}
+			}
+			require.True(t, allowed, "pruning requires list permission even for label-filtered requests")
+		})
+	}
+}
