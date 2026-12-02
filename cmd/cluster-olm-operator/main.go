@@ -56,7 +56,6 @@ const (
 	operatorControllerNamespace                   = "openshift-operator-controller"
 	operatorControllerServiceAccount              = "operator-controller-controller-manager"
 	operatorControllerClusterAdminRoleBindingName = "operator-controller-cluster-admin-rolebinding" // 5.0+ (cluster-admin)
-	operatorControllerManagerRoleName             = "operator-controller-manager-role"
 
 	// object-controller resource identifiers. object-controller is baked into the
 	// operator-controller image and runs in the same namespace (operatorControllerNamespace),
@@ -314,29 +313,6 @@ func waitForComponentRBAC(ctx context.Context, cl *clients.Clients, serviceAccou
 	return foundCRB, nil
 }
 
-// cleanupOldOperatorControllerRBAC removes pre-5.0 RBAC resources that are no longer
-// rendered by the operator-controller Helm chart after the service account deprecation.
-// The old custom ClusterRole and conditionally-named ClusterRoleBindings are replaced
-// by a single ClusterRoleBinding referencing the built-in cluster-admin ClusterRole.
-// Cleanup is best-effort: NotFound errors are ignored, other errors are logged.
-func cleanupOldOperatorControllerRBAC(ctx context.Context, cl *clients.Clients, log klog.Logger) {
-	for _, name := range legacyOperatorControllerRoleBindingNames {
-		err := cl.KubeClient.RbacV1().ClusterRoleBindings().Delete(ctx, name, metav1.DeleteOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			log.Info("Failed to clean up old ClusterRoleBinding", "name", name, "error", err)
-		} else if err == nil {
-			log.Info("Cleaned up old ClusterRoleBinding", "name", name)
-		}
-	}
-
-	err := cl.KubeClient.RbacV1().ClusterRoles().Delete(ctx, operatorControllerManagerRoleName, metav1.DeleteOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		log.Info("Failed to clean up old ClusterRole", "name", operatorControllerManagerRoleName, "error", err)
-	} else if err == nil {
-		log.Info("Cleaned up old ClusterRole", "name", operatorControllerManagerRoleName)
-	}
-}
-
 // waitForOLMv1ComponentsRBAC blocks until the RBAC that lets the privileged OLMv1 component
 // pods be admitted has propagated through the kube-apiserver's authorization cache, so their
 // Deployments are not created before the SCC admission plugin recognizes the permissions
@@ -356,12 +332,9 @@ func waitForOLMv1ComponentsRBAC(ctx context.Context, cl *clients.Clients, relate
 		return err
 	}
 	operatorControllerCRBNames := append([]string{operatorControllerClusterAdminRoleBindingName}, legacyOperatorControllerRoleBindingNames...)
-	foundCRB, err := waitForComponentRBAC(ctx, cl, operatorControllerServiceAccount, operatorControllerCRBNames, log)
+	_, err := waitForComponentRBAC(ctx, cl, operatorControllerServiceAccount, operatorControllerCRBNames, log)
 	if err != nil {
 		return err
-	}
-	if foundCRB == operatorControllerClusterAdminRoleBindingName {
-		cleanupOldOperatorControllerRBAC(ctx, cl, log)
 	}
 
 	// object-controller (only when its resources were rendered; no legacy RBAC to clean up).
@@ -431,7 +404,7 @@ func runOperator(ctx context.Context, cc *controllercmd.ControllerContext, metri
 	}
 	cb.ClusterFeatureGates = currentFeatureGates
 
-	staticResourceControllers, deploymentControllers, clusterCatalogControllers, relatedObjects, err := cb.BuildControllers("catalogd", "operator-controller")
+	staticResourceControllers, deploymentControllers, clusterCatalogControllers, relatedObjects, err := cb.BuildControllers(ctx, "catalogd", "operator-controller")
 	if err != nil {
 		return err
 	}

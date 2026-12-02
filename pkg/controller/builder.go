@@ -49,15 +49,16 @@ type Builder struct {
 	Infrastructure      *configv1.Infrastructure
 }
 
-func (b *Builder) BuildControllers(subDirectories ...string) (map[string]factory.Controller, map[string]factory.Controller, map[string]factory.Controller, []configv1.ObjectReference, error) {
+func (b *Builder) BuildControllers(ctx context.Context, subDirectories ...string) (map[string]factory.Controller, map[string]factory.Controller, map[string]factory.Controller, []configv1.ObjectReference, error) {
 	var (
 		staticResourceControllers = map[string]factory.Controller{}
 		deploymentControllers     = map[string]factory.Controller{}
 		clusterCatalogControllers = map[string]factory.Controller{}
 		relatedObjects            []configv1.ObjectReference
 		errs                      []error
+		renderedResources         = map[configv1.ObjectReference]struct{}{}
 	)
-	log := klog.FromContext(context.Background()).WithName("BuildControllers")
+	log := klog.FromContext(ctx).WithName("BuildControllers")
 
 	titler := cases.Title(language.English)
 
@@ -86,6 +87,7 @@ func (b *Builder) BuildControllers(subDirectories ...string) (map[string]factory
 				// empty manifest, ignore
 				return nil
 			}
+			renderedResources[*objReference] = struct{}{}
 			relatedObjects = append(relatedObjects, *objReference)
 
 			manifestGVK := manifest.GroupVersionKind()
@@ -150,6 +152,11 @@ func (b *Builder) BuildControllers(subDirectories ...string) (map[string]factory
 	}
 	if len(errs) > 0 {
 		return nil, nil, nil, nil, fmt.Errorf("error building controllers: %w", errors.Join(errs...))
+	}
+	// Only a complete, successful render can authorize removal. A resource in
+	// either component's render must be retained, even if it is on the legacy list.
+	if err := cleanupUninventoriedLegacyObjects(ctx, b.Clients.DynamicClient, renderedResources); err != nil {
+		log.Error(err, "Failed to clean up unrendered legacy objects; continuing")
 	}
 	return staticResourceControllers, deploymentControllers, clusterCatalogControllers, relatedObjects, nil
 }
