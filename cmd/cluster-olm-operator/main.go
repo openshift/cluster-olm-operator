@@ -64,11 +64,6 @@ const (
 	objectControllerClusterAdminRoleBindingName = "object-controller-cluster-admin-rolebinding"
 )
 
-var legacyOperatorControllerRoleBindingNames = []string{
-	"operator-controller-manager-admin-rolebinding", // pre-5.0 TechPreview, DevPreview
-	"operator-controller-manager-rolebinding",       // pre-5.0 CustomNoUpgrade
-}
-
 func main() {
 	pflag.CommandLine.SetNormalizeFunc(utilflag.WordSepNormalizeFunc)
 	pflag.CommandLine.AddGoFlagSet(goflag.CommandLine)
@@ -239,37 +234,28 @@ func waitForComponentResources(ctx context.Context, cl *clients.Clients, service
 	return nil
 }
 
-// waitForComponentRBAC waits for one of the candidate ClusterRoleBindings that grant the
+// waitForComponentRBAC waits for the ClusterRoleBinding that grants the
 // component ServiceAccount (in operatorControllerNamespace) access to the privileged SCC to
 // be created and propagated through the kube-apiserver's RBAC authorization cache. This
-// function assumes the namespace and ServiceAccount already exist. Returns the name of the
-// ClusterRoleBinding that was found.
+// function assumes the namespace and ServiceAccount already exist.
 //
 // RBAC propagation is per-subject, so each component manager (operator-controller,
 // object-controller, ...) that runs its own privileged pod under its own ServiceAccount
 // needs its own wait: a passing check for one SA says nothing about another.
-func waitForComponentRBAC(ctx context.Context, cl *clients.Clients, serviceAccount string, crbNames []string, log klog.Logger) (string, error) {
+func waitForComponentRBAC(ctx context.Context, cl *clients.Clients, serviceAccount string, crbName string, log klog.Logger) error {
 	log.Info("Waiting for component RBAC to be created and propagated", "serviceAccount", serviceAccount)
 
-	var foundCRB string
-	// Wait for ClusterRoleBinding to exist
+	// Wait for the current binding; retired bindings do not satisfy readiness.
 	err := wait.PollUntilContextTimeout(ctx, 1*time.Second, 5*time.Minute, true, func(ctx context.Context) (bool, error) {
-		for _, name := range crbNames {
-			_, err := cl.KubeClient.RbacV1().ClusterRoleBindings().Get(ctx, name, metav1.GetOptions{})
-			if err == nil {
-				foundCRB = name
-				log.Info("ClusterRoleBinding created", "name", name)
-				return true, nil
-			}
-			if !apierrors.IsNotFound(err) {
-				return false, err
-			}
+		_, err := cl.KubeClient.RbacV1().ClusterRoleBindings().Get(ctx, crbName, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			log.V(2).Info("ClusterRoleBinding does not exist yet, waiting", "name", crbName)
+			return false, nil
 		}
-		log.V(2).Info("ClusterRoleBinding does not exist yet, waiting", "names", crbNames)
-		return false, nil
+		return err == nil, err
 	})
 	if err != nil {
-		return "", fmt.Errorf("timeout waiting for ClusterRoleBinding %v to be created: %w", crbNames, err)
+		return fmt.Errorf("timeout waiting for ClusterRoleBinding %s to be created: %w", crbName, err)
 	}
 
 	// Poll using SubjectAccessReview to verify RBAC authorization cache propagation.
@@ -277,7 +263,7 @@ func waitForComponentRBAC(ctx context.Context, cl *clients.Clients, serviceAccou
 	// "privileged" SCC); we poll "use" on the privileged SCC as a representative signal
 	// that the authorization cache has propagated far enough for SCC admission to admit
 	// the component's privileged pod.
-	log.Info("ClusterRoleBinding exists, polling RBAC authorization for SCC access", "name", foundCRB)
+	log.Info("ClusterRoleBinding exists, polling RBAC authorization for SCC access", "name", crbName)
 	err = wait.PollUntilContextTimeout(ctx, 1*time.Second, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
 		sar := &authorizationv1.SubjectAccessReview{
 			Spec: authorizationv1.SubjectAccessReviewSpec{
@@ -307,10 +293,10 @@ func waitForComponentRBAC(ctx context.Context, cl *clients.Clients, serviceAccou
 		return false, nil // Continue polling
 	})
 	if err != nil {
-		return "", fmt.Errorf("timeout waiting for RBAC authorization to propagate: %w", err)
+		return fmt.Errorf("timeout waiting for RBAC authorization to propagate: %w", err)
 	}
 
-	return foundCRB, nil
+	return nil
 }
 
 // waitForOLMv1ComponentsRBAC blocks until the RBAC that lets the privileged OLMv1 component
@@ -331,9 +317,7 @@ func waitForOLMv1ComponentsRBAC(ctx context.Context, cl *clients.Clients, relate
 	if err := waitForComponentResources(ctx, cl, operatorControllerServiceAccount, log); err != nil {
 		return err
 	}
-	operatorControllerCRBNames := append([]string{operatorControllerClusterAdminRoleBindingName}, legacyOperatorControllerRoleBindingNames...)
-	_, err := waitForComponentRBAC(ctx, cl, operatorControllerServiceAccount, operatorControllerCRBNames, log)
-	if err != nil {
+	if err := waitForComponentRBAC(ctx, cl, operatorControllerServiceAccount, operatorControllerClusterAdminRoleBindingName, log); err != nil {
 		return err
 	}
 
@@ -342,7 +326,7 @@ func waitForOLMv1ComponentsRBAC(ctx context.Context, cl *clients.Clients, relate
 		if err := waitForComponentResources(ctx, cl, objectControllerServiceAccount, log); err != nil {
 			return err
 		}
-		if _, err := waitForComponentRBAC(ctx, cl, objectControllerServiceAccount, []string{objectControllerClusterAdminRoleBindingName}, log); err != nil {
+		if err := waitForComponentRBAC(ctx, cl, objectControllerServiceAccount, objectControllerClusterAdminRoleBindingName, log); err != nil {
 			return err
 		}
 	}
