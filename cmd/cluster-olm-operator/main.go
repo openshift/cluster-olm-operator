@@ -12,7 +12,6 @@ import (
 	"github.com/openshift/api/features"
 	"github.com/openshift/cluster-olm-operator/internal/versionutils"
 
-	_ "github.com/openshift/api/operator/v1/zz_generated.crd-manifests"
 	configclient "github.com/openshift/client-go/config/clientset/versioned"
 	libgoclient "github.com/openshift/library-go/pkg/config/client"
 	"github.com/openshift/library-go/pkg/controller/controllercmd"
