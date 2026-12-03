@@ -103,26 +103,13 @@ func TestWaitForComponentResources(t *testing.T) {
 }
 
 func TestWaitForComponentRBAC(t *testing.T) {
-	t.Run("returns the found ClusterRoleBinding once SAR is allowed", func(t *testing.T) {
+	t.Run("succeeds once a ClusterRoleBinding exists and SAR is allowed", func(t *testing.T) {
 		crbName := objectControllerClusterAdminRoleBindingName
 		client := fake.NewClientset(clusterRoleBindingObj(crbName))
 		allowSARReactor(client)
 
-		found, err := waitForComponentRBAC(context.Background(), &clients.Clients{KubeClient: client}, testServiceAccount, []string{crbName}, klog.Background())
+		err := waitForComponentRBAC(context.Background(), &clients.Clients{KubeClient: client}, testServiceAccount, crbName, klog.Background())
 		require.NoError(t, err)
-		assert.Equal(t, crbName, found)
-	})
-
-	t.Run("selects the existing binding among several candidates", func(t *testing.T) {
-		// Only the second candidate exists; the function should report that one.
-		existing := "operator-controller-manager-rolebinding"
-		client := fake.NewClientset(clusterRoleBindingObj(existing))
-		allowSARReactor(client)
-
-		candidates := []string{"operator-controller-cluster-admin-rolebinding", existing}
-		found, err := waitForComponentRBAC(context.Background(), &clients.Clients{KubeClient: client}, operatorControllerServiceAccount, candidates, klog.Background())
-		require.NoError(t, err)
-		assert.Equal(t, existing, found)
 	})
 
 	t.Run("errors when no ClusterRoleBinding ever appears", func(t *testing.T) {
@@ -132,7 +119,7 @@ func TestWaitForComponentRBAC(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		defer cancel()
 
-		_, err := waitForComponentRBAC(ctx, &clients.Clients{KubeClient: client}, testServiceAccount, []string{objectControllerClusterAdminRoleBindingName}, klog.Background())
+		err := waitForComponentRBAC(ctx, &clients.Clients{KubeClient: client}, testServiceAccount, objectControllerClusterAdminRoleBindingName, klog.Background())
 		require.Error(t, err)
 	})
 
@@ -149,9 +136,35 @@ func TestWaitForComponentRBAC(t *testing.T) {
 			return true, sar, nil
 		})
 
-		found, err := waitForComponentRBAC(context.Background(), &clients.Clients{KubeClient: client}, testServiceAccount, []string{crbName}, klog.Background())
+		err := waitForComponentRBAC(context.Background(), &clients.Clients{KubeClient: client}, testServiceAccount, crbName, klog.Background())
 		require.NoError(t, err)
-		assert.Equal(t, crbName, found)
 		assert.GreaterOrEqual(t, calls, 2)
 	})
+}
+
+func TestWaitForOLMv1ComponentsRBACRequiresCurrentBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		binding   string
+		wantReady bool
+	}{
+		{name: "current binding", binding: operatorControllerClusterAdminRoleBindingName, wantReady: true},
+		{name: "legacy GA binding", binding: "operator-controller-manager-rolebinding"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := fake.NewClientset(namespaceObj(operatorControllerNamespace), serviceAccountObj(operatorControllerNamespace, operatorControllerServiceAccount), clusterRoleBindingObj(tc.binding))
+			allowSARReactor(client)
+			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			defer cancel()
+			err := waitForOLMv1ComponentsRBAC(ctx, &clients.Clients{KubeClient: client}, nil, klog.Background())
+			if tc.wantReady {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				for _, action := range client.Actions() {
+					require.NotEqual(t, "subjectaccessreviews", action.GetResource().Resource, "retired bindings must not advance to the authorization check")
+				}
+			}
+		})
+	}
 }
