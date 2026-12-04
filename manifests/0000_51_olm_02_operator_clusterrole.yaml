@@ -279,6 +279,9 @@ rules:
     - get
     - list
     - watch
+  # get and delete are needed by the operand inventory: the prune controller
+  # checks that current operand objects exist and deletes stale inventory
+  # entries (e.g. clustercatalogs removed from the operand manifest set).
   - apiGroups:
     - olm.operatorframework.io
     resources:
@@ -289,6 +292,8 @@ rules:
     - create
     - patch
     - update
+    - get
+    - delete
   - apiGroups:
     - ""
     resources:
