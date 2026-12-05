@@ -14,11 +14,6 @@ import (
 	"github.com/openshift/api/features"
 	"github.com/openshift/cluster-olm-operator/internal/versionutils"
 	"github.com/openshift/cluster-olm-operator/pkg/inventory"
-	"golang.org/x/sync/errgroup"
-	appsv1 "k8s.io/api/apps/v1"
-	runtime2 "k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/dynamic"
-	"k8s.io/client-go/kubernetes"
 
 	_ "github.com/openshift/api/operator/v1/zz_generated.crd-manifests"
 	configclient "github.com/openshift/client-go/config/clientset/versioned"
@@ -30,8 +25,6 @@ import (
 	"github.com/openshift/library-go/pkg/operator/v1helpers"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
-	authorizationv1 "k8s.io/api/authorization/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -225,7 +218,7 @@ func runOperator(ctx context.Context, cc *controllercmd.ControllerContext, metri
 	}
 	cb.ClusterFeatureGates = currentFeatureGates
 
-	staticResourceControllers, deploymentControllers, clusterCatalogControllers, err := cb.BuildControllers("catalogd", "operator-controller")
+	staticResourceControllers, deploymentControllers, clusterCatalogControllers, err := cb.BuildControllers(ctx, "catalogd", "operator-controller")
 	if err != nil {
 		return err
 	}
@@ -269,32 +262,19 @@ func runOperator(ctx context.Context, cc *controllercmd.ControllerContext, metri
 	deploymentControllerList := make([]factory.Controller, 0, len(deploymentControllers))
 	clusterCatalogControllerList := make([]factory.Controller, 0, len(clusterCatalogControllers))
 
-	staticObjects := map[schema.GroupVersionResource][]*unstructured.Unstructured{}
-	deploymentObjects := map[schema.GroupVersionResource][]*unstructured.Unstructured{}
-	clusterCatalogObjects := map[schema.GroupVersionResource][]*unstructured.Unstructured{}
-
 	for name, controller := range staticResourceControllers {
 		controllerNames = append(controllerNames, name)
 		staticResourceControllerList = append(staticResourceControllerList, controller)
-		for gvr, objs := range controller.Objects {
-			staticObjects[gvr] = append(staticObjects[gvr], objs...)
-		}
 	}
 
 	for name, controller := range deploymentControllers {
 		controllerNames = append(controllerNames, name)
 		deploymentControllerList = append(deploymentControllerList, controller)
-		for gvr, objs := range controller.Objects {
-			deploymentObjects[gvr] = append(deploymentObjects[gvr], objs...)
-		}
 	}
 
 	for name, controller := range clusterCatalogControllers {
 		controllerNames = append(controllerNames, name)
 		clusterCatalogControllerList = append(clusterCatalogControllerList, controller)
-		for gvr, objs := range controller.Objects {
-			clusterCatalogObjects[gvr] = append(clusterCatalogObjects[gvr], objs...)
-		}
 	}
 
 	operatorImageVersion := status.VersionForOperatorFromEnv()
@@ -474,18 +454,6 @@ func runOperator(ctx context.Context, cc *controllercmd.ControllerContext, metri
 		}(c)
 	}
 
-	// wait for all of the staticResourceControllerList-created objects to exist
-	staticWaitCtx, staticWaitCtxCancel := context.WithTimeout(ctx, time.Second*60)
-	defer staticWaitCtxCancel()
-	if err := waitForObjectExistence(staticWaitCtx, cl.DynamicClient, staticObjects, log); err != nil {
-		return fmt.Errorf("timed out waiting for static resources to exist: %w", err)
-	}
-
-	// for deployments that require an SCC, wait until their SA has `use` permission on that SCC.
-	if err := waitForServiceAccountSCCUse(staticWaitCtx, cl.KubeClient, deploymentObjects, log); err != nil {
-		return fmt.Errorf("timed out waiting for operand ServiceAccount SCC use permissions: %w", err)
-	}
-
 	for _, c := range deploymentControllerList {
 		go func(c factory.Controller) {
 			defer runtime.HandleCrash()
@@ -510,100 +478,6 @@ func runOperator(ctx context.Context, cc *controllercmd.ControllerContext, metri
 
 	<-ctx.Done()
 	return nil
-}
-
-func getClientForObject(dynClient dynamic.Interface, gvr schema.GroupVersionResource, obj *unstructured.Unstructured) dynamic.ResourceInterface {
-	ns := obj.GetNamespace()
-	if ns == "" {
-		return dynClient.Resource(gvr)
-	}
-	return dynClient.Resource(gvr).Namespace(ns)
-}
-
-func waitForObjectExistence(ctx context.Context, dynClient dynamic.Interface, objsMap map[schema.GroupVersionResource][]*unstructured.Unstructured, log klog.Logger) error {
-	eg, ctx := errgroup.WithContext(ctx)
-	eg.SetLimit(4)
-	for gvr, objs := range objsMap {
-		for _, obj := range objs {
-			objClient := getClientForObject(dynClient, gvr, obj)
-			eg.Go(func() error {
-				gvr := gvr
-				obj := obj
-				return wait.PollUntilContextCancel(ctx, time.Millisecond*500, true, func(ctx context.Context) (bool, error) {
-					_, err := objClient.Get(ctx, obj.GetName(), metav1.GetOptions{})
-					if err == nil {
-						log.V(2).Info("object exists", "gvr", gvr, "name", obj.GetName(), "namespace", obj.GetNamespace())
-						return true, nil
-					}
-					if apierrors.IsNotFound(err) {
-						log.Info("object does not yet exist", "gvr", gvr, "name", obj.GetName(), "namespace", obj.GetNamespace())
-						return false, nil
-					}
-					return false, err
-				})
-			})
-		}
-	}
-	return eg.Wait()
-}
-
-func waitForServiceAccountSCCUse(ctx context.Context, k8sClient kubernetes.Interface, depsMap map[schema.GroupVersionResource][]*unstructured.Unstructured, log klog.Logger) error {
-	var sars []*authorizationv1.SubjectAccessReview
-	for _, deps := range depsMap {
-		for _, depUnstruct := range deps {
-			var dep appsv1.Deployment
-			if err := runtime2.DefaultUnstructuredConverter.FromUnstructured(depUnstruct.Object, &dep); err != nil {
-				return err
-			}
-			requiredSCC, ok := dep.Spec.Template.Annotations["openshift.io/required-scc"]
-			if !ok {
-				continue
-			}
-			ns := dep.GetNamespace()
-			sa := "default"
-			if dep.Spec.Template.Spec.ServiceAccountName != "" {
-				sa = dep.Spec.Template.Spec.ServiceAccountName
-			}
-
-			sars = append(sars, &authorizationv1.SubjectAccessReview{
-				Spec: authorizationv1.SubjectAccessReviewSpec{
-					User: fmt.Sprintf("system:serviceaccount:%s:%s", ns, sa),
-					ResourceAttributes: &authorizationv1.ResourceAttributes{
-						Verb:     "use",
-						Group:    "security.openshift.io",
-						Resource: "securitycontextconstraints",
-						Name:     requiredSCC,
-					},
-				},
-			})
-		}
-	}
-
-	eg, ctx := errgroup.WithContext(ctx)
-	eg.SetLimit(4)
-	for _, sar := range sars {
-		eg.Go(func() error {
-			sar := sar
-			return wait.PollUntilContextCancel(ctx, time.Millisecond*500, true, func(ctx context.Context) (bool, error) {
-				result, err := k8sClient.AuthorizationV1().SubjectAccessReviews().Create(ctx, sar, metav1.CreateOptions{})
-				if err != nil {
-					if apierrors.IsNotFound(err) {
-						log.V(2).Info("SubjectAccessReview API not ready yet, waiting")
-						return false, nil // Continue polling
-					}
-					// For other errors (network, permissions, etc.), fail fast
-					return false, err
-				}
-				if result.Status.Allowed {
-					log.Info("RBAC authorization confirmed: ServiceAccount can use privileged SCC", "serviceAccount", sar.Spec.User)
-					return true, nil
-				}
-				log.V(2).Info("RBAC not yet propagated, waiting", "reason", result.Status.Reason)
-				return false, nil // Continue polling
-			})
-		})
-	}
-	return eg.Wait()
 }
 
 // parseClusterOperatorManifestObjectReferences parses the manifests directory for olm ClusterOperator

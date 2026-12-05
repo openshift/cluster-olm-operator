@@ -54,7 +54,7 @@ type ObjectsController struct {
 	Objects map[schema.GroupVersionResource][]*unstructured.Unstructured
 }
 
-func (b *Builder) BuildControllers(subDirectories ...string) (map[string]ObjectsController, map[string]ObjectsController, map[string]ObjectsController, error) {
+func (b *Builder) BuildControllers(ctx context.Context, subDirectories ...string) (map[string]ObjectsController, map[string]ObjectsController, map[string]ObjectsController, error) {
 	var (
 		staticResourceControllers = map[string]ObjectsController{}
 		deploymentControllers     = map[string]ObjectsController{}
@@ -112,6 +112,7 @@ func (b *Builder) BuildControllers(subDirectories ...string) (map[string]Objects
 						[]deploymentcontroller.ManifestHookFunc{
 							replaceVerbosityHook("${LOG_VERBOSITY}"),
 						},
+						RequireDeploymentSCCAuthorizationHook(ctx, b.Clients.KubeClient, b.Clients.OperatorClient, SCCAuthorizationTimeout),
 						UpdateDeploymentProxyHook(b.Clients.ProxyClient),
 						UpdateDeploymentObservedConfigHook(b.Clients.OperatorClient, b.ClusterFeatureGates),
 					),
