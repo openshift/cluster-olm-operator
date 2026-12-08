@@ -5,12 +5,15 @@ import (
 	"errors"
 	goflag "flag"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"time"
 
 	configv1 "github.com/openshift/api/config/v1"
 	"github.com/openshift/api/features"
 	"github.com/openshift/cluster-olm-operator/internal/versionutils"
+	"github.com/openshift/cluster-olm-operator/pkg/inventory"
 
 	configclient "github.com/openshift/client-go/config/clientset/versioned"
 	libgoclient "github.com/openshift/library-go/pkg/config/client"
@@ -21,8 +24,6 @@ import (
 	"github.com/openshift/library-go/pkg/operator/v1helpers"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
-	authorizationv1 "k8s.io/api/authorization/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -50,24 +51,7 @@ const (
 
 	startupConfigRetryInterval = time.Second
 	startupConfigRetryTimeout  = 30 * time.Second
-
-	// operator-controller resource identifiers
-	operatorControllerNamespace                   = "openshift-operator-controller"
-	operatorControllerServiceAccount              = "operator-controller-controller-manager"
-	operatorControllerClusterAdminRoleBindingName = "operator-controller-cluster-admin-rolebinding" // 5.0+ (cluster-admin)
-	operatorControllerManagerRoleName             = "operator-controller-manager-role"
-
-	// object-controller resource identifiers. object-controller is baked into the
-	// operator-controller image and runs in the same namespace (operatorControllerNamespace),
-	// but is a separate manager with its own ServiceAccount and cluster-admin ClusterRoleBinding.
-	objectControllerServiceAccount              = "object-controller-controller-manager"
-	objectControllerClusterAdminRoleBindingName = "object-controller-cluster-admin-rolebinding"
 )
-
-var legacyOperatorControllerRoleBindingNames = []string{
-	"operator-controller-manager-admin-rolebinding", // pre-5.0 TechPreview, DevPreview
-	"operator-controller-manager-rolebinding",       // pre-5.0 CustomNoUpgrade
-}
 
 func main() {
 	pflag.CommandLine.SetNormalizeFunc(utilflag.WordSepNormalizeFunc)
@@ -192,203 +176,6 @@ func metricsTLSServingInfoWithRetry(ctx context.Context, configClient configclie
 	return servingInfo, nil
 }
 
-// waitForComponentResources waits for the operatorControllerNamespace and the given
-// ServiceAccount to be created by the static resource controllers before attempting to
-// verify RBAC propagation. This prevents the SAR check from timing out when resources
-// don't exist yet. All OLMv1 managers (operator-controller, object-controller) share
-// operatorControllerNamespace, so only the ServiceAccount varies per component.
-func waitForComponentResources(ctx context.Context, cl *clients.Clients, serviceAccount string, log klog.Logger) error {
-	log.Info("Waiting for component resources to be created", "namespace", operatorControllerNamespace, "serviceAccount", serviceAccount)
-
-	// Wait for namespace to exist
-	err := wait.PollUntilContextTimeout(ctx, 1*time.Second, 5*time.Minute, true, func(ctx context.Context) (bool, error) {
-		_, err := cl.KubeClient.CoreV1().Namespaces().Get(ctx, operatorControllerNamespace, metav1.GetOptions{})
-		if err != nil {
-			if apierrors.IsNotFound(err) {
-				log.V(2).Info("Namespace does not exist yet, waiting", "namespace", operatorControllerNamespace)
-				return false, nil // Continue polling
-			}
-			// For other errors (network, permissions, etc.), fail fast
-			return false, err
-		}
-		log.Info("Namespace created", "namespace", operatorControllerNamespace)
-		return true, nil
-	})
-	if err != nil {
-		return fmt.Errorf("timeout waiting for namespace %s to be created: %w", operatorControllerNamespace, err)
-	}
-
-	// Wait for ServiceAccount to exist
-	err = wait.PollUntilContextTimeout(ctx, 1*time.Second, 5*time.Minute, true, func(ctx context.Context) (bool, error) {
-		_, err := cl.KubeClient.CoreV1().ServiceAccounts(operatorControllerNamespace).Get(ctx, serviceAccount, metav1.GetOptions{})
-		if err != nil {
-			if apierrors.IsNotFound(err) {
-				log.V(2).Info("ServiceAccount does not exist yet, waiting", "serviceAccount", serviceAccount)
-				return false, nil // Continue polling
-			}
-			// For other errors (network, permissions, etc.), fail fast
-			return false, err
-		}
-		log.Info("ServiceAccount created", "serviceAccount", serviceAccount)
-		return true, nil
-	})
-	if err != nil {
-		return fmt.Errorf("timeout waiting for ServiceAccount %s/%s to be created: %w", operatorControllerNamespace, serviceAccount, err)
-	}
-
-	return nil
-}
-
-// waitForComponentRBAC waits for one of the candidate ClusterRoleBindings that grant the
-// component ServiceAccount (in operatorControllerNamespace) access to the privileged SCC to
-// be created and propagated through the kube-apiserver's RBAC authorization cache. This
-// function assumes the namespace and ServiceAccount already exist. Returns the name of the
-// ClusterRoleBinding that was found.
-//
-// RBAC propagation is per-subject, so each component manager (operator-controller,
-// object-controller, ...) that runs its own privileged pod under its own ServiceAccount
-// needs its own wait: a passing check for one SA says nothing about another.
-func waitForComponentRBAC(ctx context.Context, cl *clients.Clients, serviceAccount string, crbNames []string, log klog.Logger) (string, error) {
-	log.Info("Waiting for component RBAC to be created and propagated", "serviceAccount", serviceAccount)
-
-	var foundCRB string
-	// Wait for ClusterRoleBinding to exist
-	err := wait.PollUntilContextTimeout(ctx, 1*time.Second, 5*time.Minute, true, func(ctx context.Context) (bool, error) {
-		for _, name := range crbNames {
-			_, err := cl.KubeClient.RbacV1().ClusterRoleBindings().Get(ctx, name, metav1.GetOptions{})
-			if err == nil {
-				foundCRB = name
-				log.Info("ClusterRoleBinding created", "name", name)
-				return true, nil
-			}
-			if !apierrors.IsNotFound(err) {
-				return false, err
-			}
-		}
-		log.V(2).Info("ClusterRoleBinding does not exist yet, waiting", "names", crbNames)
-		return false, nil
-	})
-	if err != nil {
-		return "", fmt.Errorf("timeout waiting for ClusterRoleBinding %v to be created: %w", crbNames, err)
-	}
-
-	// Poll using SubjectAccessReview to verify RBAC authorization cache propagation.
-	// The binding grants the ServiceAccount cluster-admin (which subsumes "use" on the
-	// "privileged" SCC); we poll "use" on the privileged SCC as a representative signal
-	// that the authorization cache has propagated far enough for SCC admission to admit
-	// the component's privileged pod.
-	log.Info("ClusterRoleBinding exists, polling RBAC authorization for SCC access", "name", foundCRB)
-	err = wait.PollUntilContextTimeout(ctx, 1*time.Second, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
-		sar := &authorizationv1.SubjectAccessReview{
-			Spec: authorizationv1.SubjectAccessReviewSpec{
-				User: fmt.Sprintf("system:serviceaccount:%s:%s", operatorControllerNamespace, serviceAccount),
-				ResourceAttributes: &authorizationv1.ResourceAttributes{
-					Verb:     "use",
-					Group:    "security.openshift.io",
-					Resource: "securitycontextconstraints",
-					Name:     "privileged",
-				},
-			},
-		}
-		result, err := cl.KubeClient.AuthorizationV1().SubjectAccessReviews().Create(ctx, sar, metav1.CreateOptions{})
-		if err != nil {
-			if apierrors.IsNotFound(err) {
-				log.V(2).Info("SubjectAccessReview API not ready yet, waiting")
-				return false, nil // Continue polling
-			}
-			// For other errors (network, permissions, etc.), fail fast
-			return false, err
-		}
-		if result.Status.Allowed {
-			log.Info("RBAC authorization confirmed: ServiceAccount can use privileged SCC", "serviceAccount", serviceAccount)
-			return true, nil
-		}
-		log.V(2).Info("RBAC not yet propagated, waiting", "reason", result.Status.Reason)
-		return false, nil // Continue polling
-	})
-	if err != nil {
-		return "", fmt.Errorf("timeout waiting for RBAC authorization to propagate: %w", err)
-	}
-
-	return foundCRB, nil
-}
-
-// cleanupOldOperatorControllerRBAC removes pre-5.0 RBAC resources that are no longer
-// rendered by the operator-controller Helm chart after the service account deprecation.
-// The old custom ClusterRole and conditionally-named ClusterRoleBindings are replaced
-// by a single ClusterRoleBinding referencing the built-in cluster-admin ClusterRole.
-// Cleanup is best-effort: NotFound errors are ignored, other errors are logged.
-func cleanupOldOperatorControllerRBAC(ctx context.Context, cl *clients.Clients, log klog.Logger) {
-	for _, name := range legacyOperatorControllerRoleBindingNames {
-		err := cl.KubeClient.RbacV1().ClusterRoleBindings().Delete(ctx, name, metav1.DeleteOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			log.Info("Failed to clean up old ClusterRoleBinding", "name", name, "error", err)
-		} else if err == nil {
-			log.Info("Cleaned up old ClusterRoleBinding", "name", name)
-		}
-	}
-
-	err := cl.KubeClient.RbacV1().ClusterRoles().Delete(ctx, operatorControllerManagerRoleName, metav1.DeleteOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		log.Info("Failed to clean up old ClusterRole", "name", operatorControllerManagerRoleName, "error", err)
-	} else if err == nil {
-		log.Info("Cleaned up old ClusterRole", "name", operatorControllerManagerRoleName)
-	}
-}
-
-// waitForOLMv1ComponentsRBAC blocks until the RBAC that lets the privileged OLMv1 component
-// pods be admitted has propagated through the kube-apiserver's authorization cache, so their
-// Deployments are not created before the SCC admission plugin recognizes the permissions
-// (the race that caused flaky SCC denial events; see OCPBUGS-77899).
-//
-// operator-controller is deployed whenever this is reached. object-controller is a separate
-// manager (baked into the operator-controller image) with its own ServiceAccount, and its pod
-// also requires the privileged SCC, so it needs its own per-subject wait. It is only waited on
-// when its ServiceAccount was actually rendered (relatedObjects reflects the operator-controller
-// image's chart output). Keying on the BoxcutterRuntime feature gate instead would hang for the
-// full timeout on an operator-controller image that predates the object-controller split, since
-// the gate can be enabled before the image ships the object-controller resources.
-func waitForOLMv1ComponentsRBAC(ctx context.Context, cl *clients.Clients, relatedObjects []configv1.ObjectReference, log klog.Logger) error {
-	// The static resource controllers run asynchronously in goroutines, so we poll until the
-	// namespace and ServiceAccount exist before verifying RBAC propagation.
-	if err := waitForComponentResources(ctx, cl, operatorControllerServiceAccount, log); err != nil {
-		return err
-	}
-	operatorControllerCRBNames := append([]string{operatorControllerClusterAdminRoleBindingName}, legacyOperatorControllerRoleBindingNames...)
-	foundCRB, err := waitForComponentRBAC(ctx, cl, operatorControllerServiceAccount, operatorControllerCRBNames, log)
-	if err != nil {
-		return err
-	}
-	if foundCRB == operatorControllerClusterAdminRoleBindingName {
-		cleanupOldOperatorControllerRBAC(ctx, cl, log)
-	}
-
-	// object-controller (only when its resources were rendered; no legacy RBAC to clean up).
-	if objectControllerRendered(relatedObjects) {
-		if err := waitForComponentResources(ctx, cl, objectControllerServiceAccount, log); err != nil {
-			return err
-		}
-		if _, err := waitForComponentRBAC(ctx, cl, objectControllerServiceAccount, []string{objectControllerClusterAdminRoleBindingName}, log); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// objectControllerRendered reports whether the Helm render produced the object-controller
-// ServiceAccount in operatorControllerNamespace. relatedObjects contains an ObjectReference for
-// every rendered manifest, so this reflects what the operator-controller image's chart actually
-// ships rather than what a feature gate implies.
-func objectControllerRendered(relatedObjects []configv1.ObjectReference) bool {
-	for _, ref := range relatedObjects {
-		if ref.Resource == "serviceaccounts" && ref.Namespace == operatorControllerNamespace && ref.Name == objectControllerServiceAccount {
-			return true
-		}
-	}
-	return false
-}
-
 func runOperator(ctx context.Context, cc *controllercmd.ControllerContext, metricsConfigFile string, startupFeatureGate *configv1.FeatureGate) error {
 	cl, err := clients.New(cc)
 	if err != nil {
@@ -430,14 +217,41 @@ func runOperator(ctx context.Context, cc *controllercmd.ControllerContext, metri
 	}
 	cb.ClusterFeatureGates = currentFeatureGates
 
-	staticResourceControllers, deploymentControllers, clusterCatalogControllers, relatedObjects, err := cb.BuildControllers("catalogd", "operator-controller")
+	staticResourceControllers, deploymentControllers, clusterCatalogControllers, err := cb.BuildControllers(ctx, "catalogd", "operator-controller")
 	if err != nil {
 		return err
 	}
 
+	inv := inventory.NewInventory(
+		os.Getenv("POD_NAMESPACE"),
+		"cluster-olm-operator",
+		cl.KubeClient.CoreV1(),
+		cl.DynamicClient,
+		cl.OperatorClient,
+		cl.RESTMapper,
+		slices.Concat(
+			slices.Collect(maps.Values(staticResourceControllers)),
+			slices.Collect(maps.Values(deploymentControllers)),
+			slices.Collect(maps.Values(clusterCatalogControllers)),
+		),
+	)
+
+	operandRefs := []configv1.ObjectReference{}
 	namespaces := sets.New[string]()
-	for _, obj := range relatedObjects {
-		namespaces.Insert(obj.Namespace)
+	for _, objControllers := range []map[string]controller.ObjectsController{staticResourceControllers, deploymentControllers, clusterCatalogControllers} {
+		for _, objController := range objControllers {
+			for gvr, objs := range objController.Objects {
+				for _, obj := range objs {
+					namespaces.Insert(obj.GetNamespace())
+					operandRefs = append(operandRefs, configv1.ObjectReference{
+						Group:     gvr.Group,
+						Resource:  gvr.Resource,
+						Name:      obj.GetName(),
+						Namespace: obj.GetNamespace(),
+					})
+				}
+			}
+		}
 	}
 
 	cl.KubeInformersForNamespaces = v1helpers.NewKubeInformersForNamespaces(cl.KubeClient, namespaces.UnsortedList()...)
@@ -467,6 +281,12 @@ func runOperator(ctx context.Context, cc *controllercmd.ControllerContext, metri
 	if err != nil {
 		return err
 	}
+
+	pruneController := inventory.NewPruneController(
+		"OLMPruneController",
+		&inv,
+		cc.EventRecorder.ForComponent("OLMPruneController"),
+	)
 
 	upgradeableConditionController := controller.NewStaticUpgradeableConditionController(
 		"OLMStaticUpgradeableConditionController",
@@ -519,7 +339,7 @@ func runOperator(ctx context.Context, cc *controllercmd.ControllerContext, metri
 	if err != nil {
 		return err
 	}
-	relatedObjects = append(relatedObjects, manifestRelatedObjects...)
+	relatedObjects := append(operandRefs, manifestRelatedObjects...)
 
 	// create wrapper here and pass it instead of raw configclient
 	wrappedConfigClient := clients.NewConfigClientWrapper(
@@ -616,26 +436,21 @@ func runOperator(ctx context.Context, cc *controllercmd.ControllerContext, metri
 		return errors.New("timed out waiting for FeatureGate detection")
 	}
 
+	// Before starting any controllers that manage operand manifests,
+	// we must sync the current manifest into our inventory. This ensures
+	// that we've recorded all the possible objects we're about to create
+	// before we actually create them, which is necessary to ensure none
+	// of them will be forgotten and orphan if the process exits (e.g. due
+	// to changes in the configuration of the cluster).
+	if err := inv.Sync(ctx); err != nil {
+		return fmt.Errorf("failed to sync OLM Operator objects: %w", err)
+	}
+
 	for _, c := range append(staticResourceControllerList, upgradeableConditionController, incompatibleOperatorController, clusterOperatorController, operatorLoggingController, proxyController, tlsObserverController.Controller) {
 		go func(c factory.Controller) {
 			defer runtime.HandleCrash()
 			c.Run(ctx, 1)
 		}(c)
-	}
-
-	// Wait for operator-controller RBAC if it will be deployed.
-	// Must match the deployment decision in renderHelmTemplate (helm.go).
-	// See: OCPBUGS-77899
-	hasEnabledFeatureGates, err := cb.HasEnabledDownstreamFeatureGates(currentFeatureGates)
-	if err != nil {
-		return fmt.Errorf("unable to determine if operator-controller will be deployed: %w", err)
-	}
-	shouldWaitForOperatorController := cb.UseExperimentalFeatureSet() || hasEnabledFeatureGates
-
-	if shouldWaitForOperatorController {
-		if err := waitForOLMv1ComponentsRBAC(ctx, cl, relatedObjects, log); err != nil {
-			return err
-		}
 	}
 
 	for _, c := range deploymentControllerList {
@@ -651,6 +466,14 @@ func runOperator(ctx context.Context, cc *controllercmd.ControllerContext, metri
 			c.Run(ctx, 1)
 		}(c)
 	}
+
+	// The prune controller gates itself: its sync waits until every object in
+	// the current manifest set exists before pruning stale inventory entries,
+	// so it is safe to start at any point after inv.Sync above.
+	go func() {
+		defer runtime.HandleCrash()
+		pruneController.Run(ctx, 1)
+	}()
 
 	<-ctx.Done()
 	return nil

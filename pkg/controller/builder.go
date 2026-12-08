@@ -49,27 +49,28 @@ type Builder struct {
 	Infrastructure      *configv1.Infrastructure
 }
 
-func (b *Builder) BuildControllers(subDirectories ...string) (map[string]factory.Controller, map[string]factory.Controller, map[string]factory.Controller, []configv1.ObjectReference, error) {
+type ObjectsController struct {
+	factory.Controller
+	Objects map[schema.GroupVersionResource][]*unstructured.Unstructured
+}
+
+func (b *Builder) BuildControllers(ctx context.Context, subDirectories ...string) (map[string]ObjectsController, map[string]ObjectsController, map[string]ObjectsController, error) {
 	var (
-		staticResourceControllers = map[string]factory.Controller{}
-		deploymentControllers     = map[string]factory.Controller{}
-		clusterCatalogControllers = map[string]factory.Controller{}
-		relatedObjects            []configv1.ObjectReference
+		staticResourceControllers = map[string]ObjectsController{}
+		deploymentControllers     = map[string]ObjectsController{}
+		clusterCatalogControllers = map[string]ObjectsController{}
+		staticObjects             map[schema.GroupVersionResource][]*unstructured.Unstructured
 		errs                      []error
 	)
 	log := klog.FromContext(context.Background()).WithName("BuildControllers")
 
-	titler := cases.Title(language.English)
-
 	for _, subDirectory := range subDirectories {
 		var staticResourceFiles []string
-
-		namePrefix := strings.ReplaceAll(titler.String(subDirectory), "-", "")
 
 		sourceDir := filepath.Join(b.Assets, "helm", subDirectory)
 		manifestDir := filepath.Join(b.Assets, subDirectory)
 		if err := b.renderHelmTemplate(sourceDir, manifestDir); err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("failed to render Helm template: %w", err)
+			return nil, nil, nil, fmt.Errorf("failed to render Helm template: %w", err)
 		}
 
 		log.Info("Iterating through manifests", "directory", manifestDir)
@@ -86,72 +87,87 @@ func (b *Builder) BuildControllers(subDirectories ...string) (map[string]factory
 				// empty manifest, ignore
 				return nil
 			}
-			relatedObjects = append(relatedObjects, *objReference)
+			gvr := schema.GroupVersionResource{
+				Group:    objReference.Group,
+				Version:  manifest.GroupVersionKind().Version,
+				Resource: objReference.Resource,
+			}
 
 			manifestGVK := manifest.GroupVersionKind()
 
 			if manifestGVK.Kind == "Deployment" && manifestGVK.Group == "apps" {
-				controllerName := controllerNameForObject(namePrefix, manifest)
-				deploymentControllers[controllerName] = deploymentcontroller.NewDeploymentController(
-					controllerName,
-					manifestData,
-					b.ControllerContext.EventRecorder.ForComponent(controllerName),
-					b.Clients.OperatorClient,
-					b.Clients.KubeClient,
-					b.Clients.KubeInformerFactory.Apps().V1().Deployments(),
-					[]factory.Informer{
-						b.Clients.ProxyClient.Informer(),
-						b.Clients.OperatorClient.Informer(),
-					},
-					[]deploymentcontroller.ManifestHookFunc{
-						replaceVerbosityHook("${LOG_VERBOSITY}"),
-					},
-					UpdateDeploymentProxyHook(b.Clients.ProxyClient),
-					UpdateDeploymentObservedConfigHook(b.Clients.OperatorClient, b.ClusterFeatureGates),
-				)
+				controllerName := InstanceName(subDirectory, manifest.GroupVersionKind().Kind, manifest.GetName())
+				deploymentControllers[controllerName] = ObjectsController{
+					Controller: deploymentcontroller.NewDeploymentController(
+						controllerName,
+						manifestData,
+						b.ControllerContext.EventRecorder.ForComponent(controllerName),
+						b.Clients.OperatorClient,
+						b.Clients.KubeClient,
+						b.Clients.KubeInformerFactory.Apps().V1().Deployments(),
+						[]factory.Informer{
+							b.Clients.ProxyClient.Informer(),
+							b.Clients.OperatorClient.Informer(),
+						},
+						[]deploymentcontroller.ManifestHookFunc{
+							replaceVerbosityHook("${LOG_VERBOSITY}"),
+						},
+						RequireDeploymentSCCAuthorizationHook(ctx, b.Clients.KubeClient, b.Clients.OperatorClient, SCCAuthorizationTimeout),
+						UpdateDeploymentProxyHook(b.Clients.ProxyClient),
+						UpdateDeploymentObservedConfigHook(b.Clients.OperatorClient, b.ClusterFeatureGates),
+					),
+					Objects: map[schema.GroupVersionResource][]*unstructured.Unstructured{gvr: {manifest}},
+				}
 				return nil
 			}
 
 			if manifestGVK.Kind == "ClusterCatalog" && manifestGVK.Group == ocv1.GroupVersion.Group {
-				controllerName := controllerNameForObject(namePrefix, manifest)
-				clusterCatalogControllers[controllerName] = NewDynamicRequiredManifestController(
-					controllerName,
-					manifestData,
-					types.NamespacedName{
-						Namespace: manifest.GetNamespace(),
-						Name:      manifest.GetName(),
-					},
-					ocv1.GroupVersion.WithResource("clustercatalogs"),
-					b.Clients.OperatorClient,
-					b.Clients.DynamicClient,
-					b.Clients.ClusterCatalogClient,
-					b.ControllerContext.EventRecorder.ForComponent(controllerName),
-				)
+				controllerName := InstanceName(subDirectory, manifest.GroupVersionKind().Kind, manifest.GetName())
+				clusterCatalogControllers[controllerName] = ObjectsController{
+					Controller: NewDynamicRequiredManifestController(
+						controllerName,
+						manifestData,
+						types.NamespacedName{
+							Namespace: manifest.GetNamespace(),
+							Name:      manifest.GetName(),
+						},
+						ocv1.GroupVersion.WithResource("clustercatalogs"),
+						b.Clients.OperatorClient,
+						b.Clients.DynamicClient,
+						b.Clients.ClusterCatalogClient,
+						b.ControllerContext.EventRecorder.ForComponent(controllerName),
+					),
+					Objects: map[schema.GroupVersionResource][]*unstructured.Unstructured{gvr: {manifest}},
+				}
 				return nil
 			}
 
 			staticResourceFiles = append(staticResourceFiles, path)
+			staticObjects[gvr] = append(staticObjects[gvr], manifest)
 			return nil
 		}); err != nil {
-			return nil, nil, nil, nil, err
+			return nil, nil, nil, err
 		}
 
 		if len(staticResourceFiles) > 0 {
-			controllerName := fmt.Sprintf("%sStaticResources", namePrefix)
-			staticResourceControllers[controllerName] = staticresourcecontroller.NewStaticResourceController(
-				controllerName,
-				func(name string) ([]byte, error) { return os.ReadFile(name) },
-				staticResourceFiles,
-				b.Clients.ClientHolder(),
-				b.Clients.OperatorClient,
-				b.ControllerContext.EventRecorder.ForComponent(controllerName),
-			)
+			controllerName := fmt.Sprintf("%sStaticResources", InstanceNamePrefix(subDirectory))
+			staticResourceControllers[controllerName] = ObjectsController{
+				Controller: staticresourcecontroller.NewStaticResourceController(
+					controllerName,
+					func(name string) ([]byte, error) { return os.ReadFile(name) },
+					staticResourceFiles,
+					b.Clients.ClientHolder(),
+					b.Clients.OperatorClient,
+					b.ControllerContext.EventRecorder.ForComponent(controllerName),
+				),
+				Objects: staticObjects,
+			}
 		}
 	}
 	if len(errs) > 0 {
-		return nil, nil, nil, nil, fmt.Errorf("error building controllers: %w", errors.Join(errs...))
+		return nil, nil, nil, fmt.Errorf("error building controllers: %w", errors.Join(errs...))
 	}
-	return staticResourceControllers, deploymentControllers, clusterCatalogControllers, relatedObjects, nil
+	return staticResourceControllers, deploymentControllers, clusterCatalogControllers, nil
 }
 
 func (b *Builder) UseExperimentalFeatureSet() bool {
@@ -244,13 +260,23 @@ type object interface {
 	runtime.Object
 }
 
-func controllerNameForObject(prefix string, obj object) string {
+func InstanceNamePrefix(subDirectory string) string {
 	titler := cases.Title(language.English)
-	return fmt.Sprintf("%s%s%s",
-		strings.ReplaceAll(titler.String(prefix), "-", ""),
-		obj.GetObjectKind().GroupVersionKind().Kind,
-		strings.ReplaceAll(titler.String(obj.GetName()), "-", ""),
+	return strings.ReplaceAll(titler.String(subDirectory), "-", "")
+}
+
+func InstanceNameSuffix(kind, name string) string {
+	titler := cases.Title(language.English)
+	return fmt.Sprintf("%s%s",
+		kind,
+		strings.ReplaceAll(titler.String(name), "-", ""),
 	)
+}
+
+func InstanceName(subDirectory, kind, name string) string {
+	prefix := InstanceNamePrefix(subDirectory)
+	suffix := InstanceNameSuffix(kind, name)
+	return fmt.Sprintf("%s%s", prefix, suffix)
 }
 
 func replaceVerbosityHook(placeholder string) deploymentcontroller.ManifestHookFunc {

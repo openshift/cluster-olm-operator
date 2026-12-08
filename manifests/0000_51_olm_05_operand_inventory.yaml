@@ -1,0 +1,55 @@
+# The operand inventory tracks every object this operator has deployed, so the
+# prune controller can delete objects that later revisions of the operand
+# manifest set no longer contain. This payload manifest seeds the inventory
+# with objects that predate the inventory mechanism and are no longer rendered
+# by the operand Helm charts, so they get cleaned up from existing clusters:
+#   - openshift-redhat-marketplace ClusterCatalog: rendered by the catalogd
+#     chart through 4.21, removed in 4.22, and never cleaned up from clusters
+#     upgraded from earlier releases.
+#   - cluster-scoped operator-controller RBAC: rendered by the
+#     operator-controller chart from 4.18 (when OLMv1 was enabled by default)
+#     until the manager service account deprecation removed it. The namespaced
+#     Role/RoleBindings of the same name are still rendered and are unaffected
+#     (different resource and scope).
+#   - ClusterExtension user-facing RBAC roles and the operator-controller
+#     metrics Service: renamed or dropped from the operator-controller chart
+#     between 4.18 and 4.21 (the Extension-era editor/viewer role pair was
+#     consolidated in 4.19, the clusterextension editor role was dropped in
+#     4.21, and the metrics Service was renamed in 4.19), leaving stale
+#     objects on clusters upgraded from those releases.
+# Entries are configv1.ObjectReference JSON, sorted by group, resource,
+# namespace, name. The operator takes ownership of the "inventory" data key on
+# first sync (server-side apply with force) and removes these entries as it
+# prunes the corresponding objects.
+#
+# The create-only annotation makes the CVO create this ConfigMap once and
+# never update or delete it, so it cannot fight the operator over the
+# "inventory" data key (the same pattern as the OLM custom resource above).
+# Consequences:
+#   - Seed changes in later payloads only reach fresh installs, not clusters
+#     that already have the ConfigMap. Future cleanup seeds must be added in
+#     operator code or via a new one-time manifest.
+#   - This manifest sorts before the operator Deployment on purpose: the CVO
+#     applies component manifests lexicographically, so the ConfigMap must
+#     exist before the Deployment update can start an operator that would
+#     otherwise create it without the seed entries.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: openshift-cluster-olm-operator
+  name: operand-inventory
+  annotations:
+    include.release.openshift.io/self-managed-high-availability: "true"
+    capability.openshift.io/name: "OperatorLifecycleManagerV1"
+    release.openshift.io/create-only: "true"
+data:
+  inventory: |
+    [
+      {"group": "", "resource": "services", "namespace": "openshift-operator-controller", "name": "operator-controller-controller-manager-metrics-service"},
+      {"group": "olm.operatorframework.io", "resource": "clustercatalogs", "name": "openshift-redhat-marketplace"},
+      {"group": "rbac.authorization.k8s.io", "resource": "clusterrolebindings", "name": "operator-controller-manager-rolebinding"},
+      {"group": "rbac.authorization.k8s.io", "resource": "clusterroles", "name": "operator-controller-clusterextension-editor-role"},
+      {"group": "rbac.authorization.k8s.io", "resource": "clusterroles", "name": "operator-controller-extension-editor-role"},
+      {"group": "rbac.authorization.k8s.io", "resource": "clusterroles", "name": "operator-controller-extension-viewer-role"},
+      {"group": "rbac.authorization.k8s.io", "resource": "clusterroles", "name": "operator-controller-manager-role"}
+    ]

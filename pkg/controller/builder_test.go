@@ -17,7 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
-func TestControllerNameForObject(t *testing.T) {
+func TestInstanceNameForObject(t *testing.T) {
 	type testCase struct {
 		name     string
 		prefix   string
@@ -68,12 +68,12 @@ func TestControllerNameForObject(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			actual := controllerNameForObject(tc.prefix, tc.obj)
+			actual := InstanceName(tc.prefix, tc.obj.GetObjectKind().GroupVersionKind().Kind, tc.obj.GetName())
 			if actual != tc.expected {
 				t.Errorf("expected %q, got %q", tc.expected, actual)
 			}
 			if len(actual) > 63 {
-				// TODO: update controllerNameForObject to avoid returning names that
+				// TODO: update InstanceName to avoid returning names that
 				//    are longer than 63 characters
 				t.Skipf("TODO: controller name %q is too long", actual)
 			}
@@ -103,6 +103,11 @@ func TestWalkYAMLManifestsDir(t *testing.T) {
 			corev1.SchemeGroupVersion.WithKind("ServiceAccount"): {
 				Resource:         corev1.SchemeGroupVersion.WithResource("serviceaccounts"),
 				GroupVersionKind: corev1.SchemeGroupVersion.WithKind("ServiceAccount"),
+				Scope:            meta.RESTScopeNamespace,
+			},
+			corev1.SchemeGroupVersion.WithKind("ConfigMap"): {
+				Resource:         corev1.SchemeGroupVersion.WithResource("configmaps"),
+				GroupVersionKind: corev1.SchemeGroupVersion.WithKind("ConfigMap"),
 				Scope:            meta.RESTScopeNamespace,
 			},
 			rbacv1.SchemeGroupVersion.WithKind("ClusterRole"): {
@@ -156,6 +161,11 @@ func TestWalkYAMLManifestsDir(t *testing.T) {
 				Resource:  "services",
 				Namespace: "openshift-cluster-olm-operator",
 				Name:      "cluster-olm-operator-metrics",
+			},
+			{
+				Resource:  "configmaps",
+				Namespace: "openshift-cluster-olm-operator",
+				Name:      "operand-inventory",
 			},
 			{
 				Group:    rbacv1.GroupName,
