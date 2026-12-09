@@ -26,10 +26,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/informers"
 	cache "k8s.io/client-go/tools/cache"
 	"k8s.io/component-base/cli"
 	utilflag "k8s.io/component-base/cli/flag"
@@ -435,12 +437,25 @@ func runOperator(ctx context.Context, cc *controllercmd.ControllerContext, metri
 		return err
 	}
 
+	// Persist exact identities before any operand apply can begin.
+	inventoryConfigMaps := cl.KubeClient.CoreV1().ConfigMaps(controller.InventoryNamespace)
+	inventoryRevision, err := controller.PrepareInventory(ctx, inventoryConfigMaps, cb.Inventory)
+	if err != nil {
+		return fmt.Errorf("preparing managed resource inventory: %w", err)
+	}
+	inventoryInformers := informers.NewSharedInformerFactoryWithOptions(cl.KubeClient, 0, informers.WithNamespace(controller.InventoryNamespace), informers.WithTweakListOptions(func(options *metav1.ListOptions) {
+		options.FieldSelector = fields.OneTermEqualSelector("metadata.name", controller.InventoryName).String()
+	}))
+	inventoryInformer := inventoryInformers.Core().V1().ConfigMaps().Informer()
+
 	namespaces := sets.New[string]()
 	for _, obj := range relatedObjects {
 		namespaces.Insert(obj.Namespace)
 	}
 
 	cl.KubeInformersForNamespaces = v1helpers.NewKubeInformersForNamespaces(cl.KubeClient, namespaces.UnsortedList()...)
+
+	relatedObjects = append(relatedObjects, configv1.ObjectReference{Resource: "configmaps", Namespace: controller.InventoryNamespace, Name: controller.InventoryName})
 
 	controllerNames := make([]string, 0, len(staticResourceControllers)+len(deploymentControllers))
 	staticResourceControllerList := make([]factory.Controller, 0, len(staticResourceControllers))
@@ -461,6 +476,11 @@ func runOperator(ctx context.Context, cc *controllercmd.ControllerContext, metri
 		controllerNames = append(controllerNames, name)
 		clusterCatalogControllerList = append(clusterCatalogControllerList, controller)
 	}
+
+	const inventoryControllerName = "OLMResourceInventory"
+	inventoryController := controller.NewInventoryController(inventoryControllerName, inventoryRevision, cl.OperatorClient, inventoryConfigMaps, cl.DynamicClient, cl.RESTMapper, inventoryInformer, cb.Applies, cc.EventRecorder.ForComponent(inventoryControllerName))
+	staticResourceControllerList = append(staticResourceControllerList, inventoryController)
+	controllerNames = append(controllerNames, inventoryControllerName)
 
 	operatorImageVersion := status.VersionForOperatorFromEnv()
 	currentOCPMinorVersion, err := versionutils.GetCurrentOCPMinorVersion(operatorImageVersion)
@@ -606,6 +626,7 @@ func runOperator(ctx context.Context, cc *controllercmd.ControllerContext, metri
 		return fmt.Errorf("failed to add operator TLS change event handler: %w", err)
 	}
 
+	inventoryInformers.Start(ctx.Done())
 	cl.StartInformers(ctx)
 
 	select {

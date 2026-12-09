@@ -40,6 +40,8 @@ import (
 )
 
 type Builder struct {
+	Inventory           []InventoryResource
+	Applies             *ApplyBarrier
 	Assets              string
 	Clients             *clients.Clients
 	ControllerContext   *controllercmd.ControllerContext
@@ -50,6 +52,9 @@ type Builder struct {
 }
 
 func (b *Builder) BuildControllers(subDirectories ...string) (map[string]factory.Controller, map[string]factory.Controller, map[string]factory.Controller, []configv1.ObjectReference, error) {
+	b.Inventory = nil
+	b.Applies = &ApplyBarrier{}
+	inventory := []InventoryResource{}
 	var (
 		staticResourceControllers = map[string]factory.Controller{}
 		deploymentControllers     = map[string]factory.Controller{}
@@ -72,6 +77,10 @@ func (b *Builder) BuildControllers(subDirectories ...string) (map[string]factory
 			return nil, nil, nil, nil, fmt.Errorf("failed to render Helm template: %w", err)
 		}
 
+		if err := writeInventoryRBAC(manifestDir); err != nil {
+			return nil, nil, nil, nil, err
+		}
+
 		log.Info("Iterating through manifests", "directory", manifestDir)
 
 		if err := WalkYAMLManifestsDir(manifestDir, func(path string, manifest *unstructured.Unstructured, manifestData []byte) error {
@@ -87,6 +96,14 @@ func (b *Builder) BuildControllers(subDirectories ...string) (map[string]factory
 				return nil
 			}
 			relatedObjects = append(relatedObjects, *objReference)
+			mapping, ok := b.KnownRESTMappings[manifest.GroupVersionKind()]
+			if !ok {
+				mapping, err = b.Clients.RESTMapper.RESTMapping(manifest.GroupVersionKind().GroupKind(), manifest.GroupVersionKind().Version)
+				if err != nil {
+					return err
+				}
+			}
+			inventory = append(inventory, InventoryResource{Resource: mapping.Resource, Namespace: manifest.GetNamespace(), Name: manifest.GetName()})
 
 			manifestGVK := manifest.GroupVersionKind()
 
@@ -96,7 +113,7 @@ func (b *Builder) BuildControllers(subDirectories ...string) (map[string]factory
 					controllerName,
 					manifestData,
 					b.ControllerContext.EventRecorder.ForComponent(controllerName),
-					b.Clients.OperatorClient,
+					b.Applies.deploymentClient(b.Clients.OperatorClient, manifest.GetNamespace(), manifest.GetName()),
 					b.Clients.KubeClient,
 					b.Clients.KubeInformerFactory.Apps().V1().Deployments(),
 					[]factory.Informer{
@@ -126,6 +143,7 @@ func (b *Builder) BuildControllers(subDirectories ...string) (map[string]factory
 					b.Clients.DynamicClient,
 					b.Clients.ClusterCatalogClient,
 					b.ControllerContext.EventRecorder.ForComponent(controllerName),
+					b.Applies.track("catalog/"+controllerName),
 				)
 				return nil
 			}
@@ -143,7 +161,7 @@ func (b *Builder) BuildControllers(subDirectories ...string) (map[string]factory
 				func(name string) ([]byte, error) { return os.ReadFile(name) },
 				staticResourceFiles,
 				b.Clients.ClientHolder(),
-				b.Clients.OperatorClient,
+				b.Applies.staticClient(b.Clients.OperatorClient, controllerName),
 				b.ControllerContext.EventRecorder.ForComponent(controllerName),
 			)
 		}
@@ -151,6 +169,7 @@ func (b *Builder) BuildControllers(subDirectories ...string) (map[string]factory
 	if len(errs) > 0 {
 		return nil, nil, nil, nil, fmt.Errorf("error building controllers: %w", errors.Join(errs...))
 	}
+	b.Inventory = inventory
 	return staticResourceControllers, deploymentControllers, clusterCatalogControllers, relatedObjects, nil
 }
 
