@@ -1329,8 +1329,8 @@ github.com/securego/gosec/v2/rules
 # github.com/shopspring/decimal v1.4.0
 ## explicit; go 1.10
 github.com/shopspring/decimal
-# github.com/sirupsen/logrus v1.9.4
-## explicit; go 1.17
+# github.com/sirupsen/logrus v1.10.2
+## explicit; go 1.23
 github.com/sirupsen/logrus
 # github.com/sivchari/containedctx v1.0.3
 ## explicit; go 1.17
@@ -1922,7 +1922,7 @@ gopkg.in/yaml.v2
 # gopkg.in/yaml.v3 v3.0.1
 ## explicit
 gopkg.in/yaml.v3
-# helm.sh/helm/v3 v3.21.4
+# helm.sh/helm/v3 v3.22.2
 ## explicit; go 1.26.0
 helm.sh/helm/v3/cmd/helm
 helm.sh/helm/v3/cmd/helm/require
