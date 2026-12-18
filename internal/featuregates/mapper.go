@@ -12,6 +12,11 @@ import (
 
 // Add your new upstream feature gate here
 const (
+	// newOLMFeatureGatePrefix is the required prefix for all downstream OLM feature gates.
+	// Kept as a local string so this package does not depend on the retired NewOLM gate
+	// constant from openshift/api.
+	newOLMFeatureGatePrefix = "NewOLM"
+
 	// ref:
 	// 1. https://github.com/operator-framework/operator-controller/pull/1643
 	// 2. https://github.com/operator-framework/operator-controller/commit/5965d5c9ee56e9077dca39afa59047ece84ed97e#diff-bfcbe63805e38aeb1d57481bd753566c7ddf58702829e1c1ffd7698bd047de67R309
@@ -83,14 +88,15 @@ func NewMapper() *Mapper {
 
 	for _, m := range []gateMapFunc{featureGates} {
 		for downstreamGate := range m {
-			// features.FeatureGateNewOLM is a GA-enabled downstream feature gate.
+			// The bare "NewOLM" gate is a GA-enabled downstream feature gate and must not
+			// appear as a mapping key. All mapped downstream gates must use the NewOLM prefix.
 			// If there is a need to enable upstream alpha/beta features in the downstream GA release
 			// get approval via a merged openshift/enhancement describing the need, then carve out
 			// an exception in this failsafe code
-			if downstreamGate == features.FeatureGateNewOLM {
+			if string(downstreamGate) == newOLMFeatureGatePrefix {
 				panic(errors.New("FeatureGateNewOLM used in mappings"))
 			}
-			if !strings.HasPrefix(string(downstreamGate), string(features.FeatureGateNewOLM)) {
+			if !strings.HasPrefix(string(downstreamGate), newOLMFeatureGatePrefix) {
 				panic(errors.New("all downstream feature gates must use NewOLM prefix by convention"))
 			}
 		}

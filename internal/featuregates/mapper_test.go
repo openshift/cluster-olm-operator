@@ -225,10 +225,10 @@ func TestMapper_FeatureGateValidation(t *testing.T) {
 
 		for _, gate := range gates {
 			gateStr := string(gate)
-			if !strings.HasPrefix(gateStr, string(features.FeatureGateNewOLM)) {
+			if !strings.HasPrefix(gateStr, newOLMFeatureGatePrefix) {
 				t.Errorf("Feature gate %s does not have NewOLM prefix", gate)
 			}
-			if gate == features.FeatureGateNewOLM {
+			if gateStr == newOLMFeatureGatePrefix {
 				t.Errorf("Feature gate should not be FeatureGateNewOLM directly: %s", gate)
 			}
 		}
