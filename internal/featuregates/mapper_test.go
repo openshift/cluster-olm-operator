@@ -30,7 +30,6 @@ func TestMapper_DownstreamFeatureGates(t *testing.T) {
 	gates := mapper.DownstreamFeatureGates()
 
 	expectedGates := []configv1.FeatureGateName{
-		features.FeatureGateNewOLMWebhookProviderOpenshiftServiceCA,
 		features.FeatureGateNewOLMCatalogdAPIV1Metas,
 		features.FeatureGateNewOLMBoxCutterRuntime,
 		features.FeatureGateNewOLMConfigAPI,
@@ -69,12 +68,6 @@ func TestMapper_UpstreamForDownstream(t *testing.T) {
 			expectFunc:     true,
 		},
 		{
-			name:           "valid downstream gate - webhook provider",
-			downstreamGate: features.FeatureGateNewOLMWebhookProviderOpenshiftServiceCA,
-			enabled:        true,
-			expectFunc:     true,
-		},
-		{
 			name:           "valid downstream gate - catalogd api v1 metas",
 			downstreamGate: features.FeatureGateNewOLMCatalogdAPIV1Metas,
 			enabled:        false,
@@ -108,35 +101,6 @@ func TestMapper_FeatureGateMappings(t *testing.T) {
 		enabled        bool
 		expectedValues map[string]interface{}
 	}{
-		{
-			name:           "WebhookProviderOpenshiftServiceCA enabled",
-			downstreamGate: features.FeatureGateNewOLMWebhookProviderOpenshiftServiceCA,
-			enabled:        true,
-			expectedValues: map[string]interface{}{
-				"options": map[string]interface{}{
-					"operatorController": map[string]interface{}{
-						"features": map[string]interface{}{
-							"enabled":  []interface{}{WebhookProviderOpenshiftServiceCA},
-							"disabled": []interface{}{WebhookProviderCertManager},
-						},
-					},
-				},
-			},
-		},
-		{
-			name:           "WebhookProviderOpenshiftServiceCA disabled",
-			downstreamGate: features.FeatureGateNewOLMWebhookProviderOpenshiftServiceCA,
-			enabled:        false,
-			expectedValues: map[string]interface{}{
-				"options": map[string]interface{}{
-					"operatorController": map[string]interface{}{
-						"features": map[string]interface{}{
-							"disabled": []interface{}{WebhookProviderCertManager, WebhookProviderOpenshiftServiceCA},
-						},
-					},
-				},
-			},
-		},
 		{
 			name:           "CatalogdAPIV1Metas enabled",
 			downstreamGate: features.FeatureGateNewOLMCatalogdAPIV1Metas,
@@ -215,6 +179,29 @@ func TestMapper_FeatureGateMappings(t *testing.T) {
 				t.Errorf("Expected values %v, got %v", tt.expectedValues, actual)
 			}
 		})
+	}
+}
+
+func TestApplyWebhookCertificateProviderDefaults(t *testing.T) {
+	hv := helmvalues.NewHelmValues()
+	if err := ApplyWebhookCertificateProviderDefaults(hv); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	expectedValues := map[string]interface{}{
+		"options": map[string]interface{}{
+			"operatorController": map[string]interface{}{
+				"features": map[string]interface{}{
+					"enabled":  []interface{}{WebhookProviderOpenshiftServiceCA},
+					"disabled": []interface{}{WebhookProviderCertManager},
+				},
+			},
+		},
+	}
+
+	actual := hv.GetValues()
+	if !reflect.DeepEqual(actual, expectedValues) {
+		t.Errorf("Expected values %v, got %v", expectedValues, actual)
 	}
 }
 

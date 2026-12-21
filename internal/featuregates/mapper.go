@@ -58,18 +58,22 @@ func enableOperatorControllerFeature(v *helmvalues.HelmValues, enabled bool, fea
 	return enableFeature(v, helmvalues.DisableOperatorController, helmvalues.EnableOperatorController, feature)
 }
 
+// ApplyWebhookCertificateProviderDefaults always enables WebhookProviderOpenshiftServiceCA and
+// disables WebhookProviderCertManager. Upstream defaults both to true and operator-controller
+// prefers CertManager when both are enabled, so these must be set unconditionally now that the
+// former OpenShift ServiceCA webhook-provider downstream gate is removed.
+func ApplyWebhookCertificateProviderDefaults(v *helmvalues.HelmValues) error {
+	return errors.Join(
+		enableOperatorControllerFeature(v, true, WebhookProviderOpenshiftServiceCA),
+		enableOperatorControllerFeature(v, false, WebhookProviderCertManager),
+	)
+}
+
 func NewMapper() *Mapper {
 	// Add your downstream to upstream mapping here
 
 	featureGates := gateMapFunc{
 		// features.FeatureGateNewOLMMyDownstreamFeature: functon that returns a list of enabled and disabled gates
-		features.FeatureGateNewOLMWebhookProviderOpenshiftServiceCA: func(v *helmvalues.HelmValues, enabled bool) error {
-			return errors.Join(
-				enableOperatorControllerFeature(v, enabled, WebhookProviderOpenshiftServiceCA),
-				// Always disable WebhookProviderCertManager
-				enableOperatorControllerFeature(v, false, WebhookProviderCertManager),
-			)
-		},
 		features.FeatureGateNewOLMCatalogdAPIV1Metas: func(v *helmvalues.HelmValues, enabled bool) error {
 			return enableCatalogdFeature(v, enabled, APIV1MetasHandler)
 		},
