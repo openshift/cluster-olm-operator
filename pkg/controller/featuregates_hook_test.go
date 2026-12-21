@@ -51,7 +51,7 @@ func TestUpstreamFeatureGates(t *testing.T) {
 		expectError              bool
 	}{
 		{
-			name: "empty downstream gates",
+			name: "empty downstream gates still apply webhook provider defaults",
 			clusterGatesConfig: newMockFeatureGate(
 				[]configv1.FeatureGateName{},
 				[]configv1.FeatureGateName{},
@@ -62,8 +62,17 @@ func TestUpstreamFeatureGates(t *testing.T) {
 					return nil
 				}
 			},
-			expectedValues: map[string]interface{}{},
-			expectError:    false,
+			expectedValues: map[string]interface{}{
+				"options": map[string]interface{}{
+					"operatorController": map[string]interface{}{
+						"features": map[string]interface{}{
+							"enabled":  []interface{}{"WebhookProviderOpenshiftServiceCA"},
+							"disabled": []interface{}{"WebhookProviderCertManager"},
+						},
+					},
+				},
+			},
+			expectError: false,
 		},
 		{
 			name: "single enabled feature gate",
@@ -89,7 +98,8 @@ func TestUpstreamFeatureGates(t *testing.T) {
 				"options": map[string]interface{}{
 					"operatorController": map[string]interface{}{
 						"features": map[string]interface{}{
-							"enabled": []interface{}{"DeploymentConfig"},
+							"enabled":  []interface{}{"DeploymentConfig", "WebhookProviderOpenshiftServiceCA"},
+							"disabled": []interface{}{"WebhookProviderCertManager"},
 						},
 					},
 				},
@@ -120,7 +130,8 @@ func TestUpstreamFeatureGates(t *testing.T) {
 				"options": map[string]interface{}{
 					"operatorController": map[string]interface{}{
 						"features": map[string]interface{}{
-							"disabled": []interface{}{"DeploymentConfig"},
+							"enabled":  []interface{}{"WebhookProviderOpenshiftServiceCA"},
+							"disabled": []interface{}{"DeploymentConfig", "WebhookProviderCertManager"},
 						},
 					},
 				},
@@ -135,13 +146,13 @@ func TestUpstreamFeatureGates(t *testing.T) {
 					features.FeatureGateNewOLMBoxCutterRuntime,
 				},
 				[]configv1.FeatureGateName{
-					features.FeatureGateNewOLMWebhookProviderOpenshiftServiceCA,
+					features.FeatureGateNewOLMCatalogdAPIV1Metas,
 				},
 			),
 			downstreamGates: []configv1.FeatureGateName{
 				features.FeatureGateNewOLMConfigAPI,
 				features.FeatureGateNewOLMBoxCutterRuntime,
-				features.FeatureGateNewOLMWebhookProviderOpenshiftServiceCA,
+				features.FeatureGateNewOLMCatalogdAPIV1Metas,
 			},
 			downstreamToUpstreamFunc: func(gate configv1.FeatureGateName) func(*helmvalues.HelmValues, bool) error {
 				switch gate {
@@ -159,12 +170,12 @@ func TestUpstreamFeatureGates(t *testing.T) {
 						}
 						return hv.AddListValue("options.operatorController.features.disabled", "BoxcutterRuntime")
 					}
-				case features.FeatureGateNewOLMWebhookProviderOpenshiftServiceCA:
+				case features.FeatureGateNewOLMCatalogdAPIV1Metas:
 					return func(hv *helmvalues.HelmValues, enabled bool) error {
 						if enabled {
-							return hv.AddListValue("options.operatorController.features.enabled", "WebhookProviderOpenshiftServiceCA")
+							return hv.AddListValue("options.catalogd.features.enabled", "APIV1MetasHandler")
 						}
-						return hv.AddListValue("options.operatorController.features.disabled", "WebhookProviderOpenshiftServiceCA")
+						return hv.AddListValue("options.catalogd.features.disabled", "APIV1MetasHandler")
 					}
 				}
 				return func(_ *helmvalues.HelmValues, _ bool) error {
@@ -175,8 +186,13 @@ func TestUpstreamFeatureGates(t *testing.T) {
 				"options": map[string]interface{}{
 					"operatorController": map[string]interface{}{
 						"features": map[string]interface{}{
-							"enabled":  []interface{}{"BoxcutterRuntime", "DeploymentConfig"},
-							"disabled": []interface{}{"WebhookProviderOpenshiftServiceCA"},
+							"enabled":  []interface{}{"BoxcutterRuntime", "DeploymentConfig", "WebhookProviderOpenshiftServiceCA"},
+							"disabled": []interface{}{"WebhookProviderCertManager"},
+						},
+					},
+					"catalogd": map[string]interface{}{
+						"features": map[string]interface{}{
+							"disabled": []interface{}{"APIV1MetasHandler"},
 						},
 					},
 				},
@@ -195,8 +211,17 @@ func TestUpstreamFeatureGates(t *testing.T) {
 					return errors.New("mapping function error")
 				}
 			},
-			expectedValues: map[string]interface{}{},
-			expectError:    true,
+			expectedValues: map[string]interface{}{
+				"options": map[string]interface{}{
+					"operatorController": map[string]interface{}{
+						"features": map[string]interface{}{
+							"enabled":  []interface{}{"WebhookProviderOpenshiftServiceCA"},
+							"disabled": []interface{}{"WebhookProviderCertManager"},
+						},
+					},
+				},
+			},
+			expectError: true,
 		},
 		{
 			name: "multiple mapping function errors",
@@ -216,8 +241,17 @@ func TestUpstreamFeatureGates(t *testing.T) {
 					return errors.New("mapping error for " + string(gate))
 				}
 			},
-			expectedValues: map[string]interface{}{},
-			expectError:    true,
+			expectedValues: map[string]interface{}{
+				"options": map[string]interface{}{
+					"operatorController": map[string]interface{}{
+						"features": map[string]interface{}{
+							"enabled":  []interface{}{"WebhookProviderOpenshiftServiceCA"},
+							"disabled": []interface{}{"WebhookProviderCertManager"},
+						},
+					},
+				},
+			},
+			expectError: true,
 		},
 		{
 			name: "unknown downstream gate",
@@ -232,30 +266,26 @@ func TestUpstreamFeatureGates(t *testing.T) {
 					return nil
 				}
 			},
-			expectedValues: map[string]interface{}{},
-			expectError:    false,
+			expectedValues: map[string]interface{}{
+				"options": map[string]interface{}{
+					"operatorController": map[string]interface{}{
+						"features": map[string]interface{}{
+							"enabled":  []interface{}{"WebhookProviderOpenshiftServiceCA"},
+							"disabled": []interface{}{"WebhookProviderCertManager"},
+						},
+					},
+				},
+			},
+			expectError: false,
 		},
 		{
-			name: "complex webhook provider scenario",
+			name: "webhook provider defaults with no downstream webhook gate",
 			clusterGatesConfig: newMockFeatureGate(
-				[]configv1.FeatureGateName{features.FeatureGateNewOLMWebhookProviderOpenshiftServiceCA},
+				[]configv1.FeatureGateName{},
 				[]configv1.FeatureGateName{},
 			),
-			downstreamGates: []configv1.FeatureGateName{features.FeatureGateNewOLMWebhookProviderOpenshiftServiceCA},
-			downstreamToUpstreamFunc: func(gate configv1.FeatureGateName) func(*helmvalues.HelmValues, bool) error {
-				if gate == features.FeatureGateNewOLMWebhookProviderOpenshiftServiceCA {
-					return func(hv *helmvalues.HelmValues, enabled bool) error {
-						var errs []error
-						if enabled {
-							errs = append(errs, hv.AddListValue("options.operatorController.features.enabled", "WebhookProviderOpenshiftServiceCA"))
-						} else {
-							errs = append(errs, hv.AddListValue("options.operatorController.features.disabled", "WebhookProviderOpenshiftServiceCA"))
-						}
-						// Always disable cert manager
-						errs = append(errs, hv.AddListValue("options.operatorController.features.disabled", "WebhookProviderCertManager"))
-						return errors.Join(errs...)
-					}
-				}
+			downstreamGates: []configv1.FeatureGateName{},
+			downstreamToUpstreamFunc: func(_ configv1.FeatureGateName) func(*helmvalues.HelmValues, bool) error {
 				return func(_ *helmvalues.HelmValues, _ bool) error {
 					return nil
 				}
@@ -355,7 +385,8 @@ func TestUpstreamFeatureGates_EdgeCases(t *testing.T) {
 			"options": map[string]interface{}{
 				"operatorController": map[string]interface{}{
 					"features": map[string]interface{}{
-						"disabled": []interface{}{"TestFeature"},
+						"enabled":  []interface{}{"WebhookProviderOpenshiftServiceCA"},
+						"disabled": []interface{}{"TestFeature", "WebhookProviderCertManager"},
 					},
 				},
 			},
@@ -374,7 +405,7 @@ func TestMockFeatureGate(t *testing.T) {
 		features.FeatureGateNewOLMConfigAPI,
 	}
 	disabled := []configv1.FeatureGateName{
-		features.FeatureGateNewOLMWebhookProviderOpenshiftServiceCA,
+		features.FeatureGateNewOLMCatalogdAPIV1Metas,
 	}
 
 	mock := newMockFeatureGate(enabled, disabled)
